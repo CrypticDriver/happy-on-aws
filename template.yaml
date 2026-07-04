@@ -1,0 +1,286 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  happy-on-aws: Self-hosted Happy Coder relay server (github.com/slopus/happy)
+  on a single EC2 instance, exposed exclusively through CloudFront.
+  ALB and EC2 reject all other public traffic.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC to deploy into (must have an Internet Gateway)
+  InstanceSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet for the EC2 instance (needs outbound internet)
+  AlbSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two public subnets in different AZs for the ALB
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    Description: ARM64 (Graviton) instance type
+    AllowedValues: [t4g.small, t4g.medium, t4g.large, m8g.medium, m8g.large]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: Amazon Linux 2023 ARM64 AMI (auto-resolved, do not change)
+  HappyRepo:
+    Type: String
+    Default: https://github.com/slopus/happy
+    Description: Happy monorepo to build the server from
+  DataVolumeSize:
+    Type: Number
+    Default: 20
+    Description: Root EBS volume size in GiB
+
+Resources:
+  # ---------- Helper: random secrets + CloudFront origin-facing prefix list ----------
+  HelperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DescribePrefixLists
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeManagedPrefixLists
+                Resource: '*'
+
+  HelperFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt HelperRole.Arn
+      Code:
+        ZipFile: |
+          import boto3, secrets, json, urllib3, uuid
+          http = urllib3.PoolManager()
+          def send(event, context, status, data, phys):
+              body = json.dumps({
+                  "Status": status, "Reason": "see CloudWatch",
+                  "PhysicalResourceId": phys or str(uuid.uuid4()),
+                  "StackId": event["StackId"], "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "NoEcho": True, "Data": data})
+              http.request("PUT", event["ResponseURL"], body=body,
+                           headers={"content-type": ""})
+          def handler(event, context):
+              try:
+                  phys = event.get("PhysicalResourceId")
+                  if event["RequestType"] == "Delete":
+                      send(event, context, "SUCCESS", {}, phys); return
+                  ec2 = boto3.client("ec2")
+                  pls = ec2.describe_managed_prefix_lists(Filters=[{
+                      "Name": "prefix-list-name",
+                      "Values": ["com.amazonaws.global.cloudfront.origin-facing"]}])
+                  pl = pls["PrefixLists"][0]["PrefixListId"]
+                  data = {
+                      "PrefixListId": pl,
+                      "OriginVerifySecret": secrets.token_hex(24),
+                      "Seed": secrets.token_hex(32),
+                      "MasterSecret": secrets.token_hex(32)}
+                  send(event, context, "SUCCESS", data, phys)
+              except Exception as e:
+                  send(event, context, "FAILED", {"Error": str(e)}, None)
+
+  Helper:
+    Type: Custom::HappyHelper
+    Properties:
+      ServiceToken: !GetAtt HelperFunction.Arn
+
+  # ---------- Security groups ----------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Happy ALB - accepts traffic from CloudFront origin-facing ranges only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !GetAtt Helper.PrefixListId
+          Description: CloudFront origin-facing only
+      Tags:
+        - { Key: Name, Value: happy-alb-sg }
+
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Happy server - accepts traffic from the ALB only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3005
+          ToPort: 3005
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: from ALB only
+      Tags:
+        - { Key: Name, Value: happy-ec2-sg }
+
+  # ---------- Instance IAM (SSM only, least privilege) ----------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ---------- EC2 instance ----------
+  HappyInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref InstanceSubnetId
+      SecurityGroupIds: [!Ref InstanceSecurityGroup]
+      IamInstanceProfile: !Ref InstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: !Ref DataVolumeSize
+            VolumeType: gp3
+            DeleteOnTermination: true
+      Tags:
+        - { Key: Name, Value: happy-server }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -xe
+          exec > /var/log/happy-bootstrap.log 2>&1
+          dnf install -y docker git
+          systemctl enable --now docker
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -sL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-aarch64" \
+            -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+          # swap: pnpm build needs more than 2GB RAM on small instances
+          fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+          echo '/swapfile none swap sw 0 0' >> /etc/fstab
+          cd /opt
+          git clone --depth 1 ${HappyRepo} happy-src
+          cd happy-src
+          docker build -t happy-server:latest .
+          mkdir -p /opt/happy-stack && cd /opt/happy-stack
+          cat > docker-compose.yml <<YML
+          services:
+            happy-server:
+              image: happy-server:latest
+              ports: ["3005:3005"]
+              restart: unless-stopped
+              volumes: ["happy_data:/data"]
+              environment:
+                - NODE_ENV=production
+                - HANDY_MASTER_SECRET=${Helper.MasterSecret}
+                - SEED=${Helper.Seed}
+          volumes:
+            happy_data:
+          YML
+          docker compose up -d
+
+  # ---------- Load balancer ----------
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 3005
+      TargetType: instance
+      Targets:
+        - Id: !Ref HappyInstance
+          Port: 3005
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Ref AlbSubnetIds
+      SecurityGroups: [!Ref AlbSecurityGroup]
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '403'
+            ContentType: text/plain
+            MessageBody: Forbidden
+  ListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Verify
+            Values: [!GetAtt Helper.OriginVerifySecret]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------- CloudFront (the only public entrance) ----------
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: happy-on-aws self-hosted relay
+        Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: happy-alb
+            DomainName: !GetAtt LoadBalancer.DNSName
+            CustomOriginConfig:
+              HTTPPort: 80
+              OriginProtocolPolicy: http-only
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 60
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !GetAtt Helper.OriginVerifySecret
+        DefaultCacheBehavior:
+          TargetOriginId: happy-alb
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # CachingDisabled
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # AllViewerExceptHostHeader
+
+Outputs:
+  HappyServerUrl:
+    Description: Your self-hosted Happy relay URL (use as HAPPY_SERVER_URL and app API Endpoint)
+    Value: !Sub https://${Distribution.DomainName}
+  InstanceId:
+    Description: EC2 instance id (connect via SSM Session Manager)
+    Value: !Ref HappyInstance
+  BootstrapNote:
+    Description: First boot builds the server from source
+    Value: Allow 10-20 minutes after stack creation before the /health endpoint responds
